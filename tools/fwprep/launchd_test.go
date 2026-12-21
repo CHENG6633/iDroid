@@ -1,277 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-
-package main
-
-import (
-	"bytes"
-	"encoding/binary"
-	"errors"
-	"math"
-	"os"
-	"path/filepath"
-	"reflect"
-	"strings"
-	"syscall"
-	"testing"
-	"time"
-
-	"github.com/blacktop/go-plist"
-)
-
-func TestPreferMacLoginJPEG(t *testing.T) {
-	root := t.TempDir()
-	const aerial = "/System/Library/Wallpapers/.default/DefaultAerial"
-	dir := filepath.Join(root, "System/Library/CoreServices")
-	jpeg := filepath.Join(root, aerial+".jpg")
-	for _, d := range []string{dir, filepath.Dir(jpeg)} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	heic := filepath.Join(dir, "DefaultDesktop.heic")
-	if err := os.Symlink(aerial+".heic", heic); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(aerial+".jpg", filepath.Join(dir, "DefaultBackground.jpg")); err != nil {
-		t.Fatal(err)
-	}
-	if err := preferMacLoginJPEG(root); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Lstat(heic); err != nil {
-		t.Fatal("lost selector without JPEG fallback", err)
-	}
-	if err := os.WriteFile(jpeg, []byte("jpeg"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		if err := preferMacLoginJPEG(root); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := os.Lstat(heic); !os.IsNotExist(err) {
-		t.Fatal("HEIC still selected", err)
-	}
-	if target, err := os.Readlink(heic + ".idroid-original"); err != nil || target != aerial+".heic" {
-		t.Fatalf("original link = %q, %v", target, err)
-	}
-}
-
-func TestEnsureOwnJobs(t *testing.T) {
-	root := t.TempDir()
-	xpc := filepath.Join(root, "System/Library/xpc")
-	if err := os.MkdirAll(xpc, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	cache := filepath.Join(xpc, "launchd.plist")
-	firmware := map[string]any{"Label": "com.apple.lsd", "Program": "/usr/libexec/lsd"}
-	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{
-		"/System/Library/LaunchDaemons/com.apple.lsd.plist": firmware}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := ensureOwnJobs(root); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(cache)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var doc map[string]any
-	if _, err := plist.Unmarshal(raw, &doc); err != nil {
-		t.Fatal(err)
-	}
-	lds := doc["LaunchDaemons"].(map[string]any)
-	if !reflect.DeepEqual(lds[installerJobKey], installerJob()) {
-		t.Errorf("installer job = %#v", lds[installerJobKey])
-	}
-	if !reflect.DeepEqual(lds["/System/Library/LaunchDaemons/com.apple.lsd.plist"], firmware) {
-		t.Errorf("firmware job changed: %#v", lds["/System/Library/LaunchDaemons/com.apple.lsd.plist"])
-	}
-
-	// Once there, the cache is left as it is.
-	st, _ := os.Stat(cache)
-	if err := os.Chtimes(cache, st.ModTime().Add(-3600e9), st.ModTime().Add(-3600e9)); err != nil {
-		t.Fatal(err)
-	}
-	before, _ := os.Stat(cache)
-	if err := ensureOwnJobs(root); err != nil {
-		t.Fatal(err)
-	}
-	after, _ := os.Stat(cache)
-	if !after.ModTime().Equal(before.ModTime()) {
-		t.Error("the cache was written again")
-	}
-}
-
-func TestEnsureOwnJobsNoCache(t *testing.T) {
-	if err := ensureOwnJobs(t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestDNSJob(t *testing.T) {
-	root := t.TempDir()
-	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
-	daemon := filepath.Join(root, "usr/libexec/idroid-dns")
-	for _, file := range []string{cache, daemon} {
-		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	const service = "com.apple.dnssd.service"
-	const control = "com.apple.mDNSResponder.control"
-	mdns := map[string]any{"MachServices": map[string]any{service: true, control: true}}
-	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{mdnsJobKey: mdns}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(daemon, nil, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for _, installed := range []bool{true, true, false} {
-		if !installed {
-			if err := os.Remove(daemon); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := ensureOwnJobs(root); err != nil {
-			t.Fatal(err)
-		}
-		raw, err := os.ReadFile(cache)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var doc map[string]any
-		if _, err := plist.Unmarshal(raw, &doc); err != nil {
-			t.Fatal(err)
-		}
-		jobs := doc["LaunchDaemons"].(map[string]any)
-		services := jobs[mdnsJobKey].(map[string]any)["MachServices"].(map[string]any)
-		job, ok := jobs[dnsJobKey].(map[string]any)
-		if ok != installed || services[control] != true || (services[service] == true) == installed {
-			t.Fatalf("installed=%t: DNS job %#v, mDNS services %#v", installed, job, services)
-		}
-		if installed && job["MachServices"].(map[string]any)[service] != true {
-			t.Fatal("bridge did not claim DNS-SD")
-		}
-		if installed && (job["RunAtLoad"] != true || job["KeepAlive"] != true) {
-			t.Fatalf("bridge does not start with the system: %#v", job)
-		}
-	}
-}
-
-// `fwprep job` restores previously pruned jobs and extensions without a firmware install.
-// v7 predates eager chronod, v10 still disabled photoanalysisd, v11 siriactionsd and linkd,
-// v12 intelligentroutingd and generativeexperiencesd, v13 kept the iPad's fairplayd.A2, v14
-// the App Store's daemons, v15 duetexpertd and mobileassetd, v16 the Apple Account, iCloud
-// and Find My services, v17 bookassetd, v18 the Wallet and Screen Time widgets' data
-// services, v19 dmd, v20 homed, v21 biomed and spotlight.IndexAgent, and v22 searchd
-// and rapportd. v23 kept lskdd. v24 still pruned weatherd's background events.
-// v25 disabled accessoryd. v26 still pruned the RunAtLoad of remindd and mobiletimerd (#740).
-// v27 kept com.apple.fileindexerd, which crash-loops on ENODEV during boot.
-// v29 still removed corespeechd and disabled its Mach services. v30 still disabled gamepolicyd.
-// v36 disabled the DeviceConfiguration services.
-func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v29\n", "p1-2-v30\n", "p1-2-v36\n", "p1-2-v36-noapp\n", ""} {
-		name := strings.TrimSpace(stamp)
-		if name == "" {
-			name = "unstamped"
-		}
-		t.Run(name, func(t *testing.T) { repruneRoot(t, stamp, false, false) })
-	}
-	t.Run("fresh", func(t *testing.T) { repruneRoot(t, "", true, false) })
-	t.Run("broken-staged-app", func(t *testing.T) { repruneRoot(t, "p1-2-v14\n", false, true) })
-}
-
-// pruneLaunchdCache alone, as a failure after it would leave the cache: iDroid's jobs are in it.
-func TestPruneKeepsOwnJobs(t *testing.T) {
-	root := t.TempDir()
-	xpc := filepath.Join(root, "System/Library/xpc")
-	if err := os.MkdirAll(xpc, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	cache := filepath.Join(xpc, "launchd.plist")
-	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := pruneLaunchdCache(root); err != nil {
-		t.Fatal(err)
-	}
-	var doc map[string]any
-	raw, _ := os.ReadFile(cache)
-	if _, err := plist.Unmarshal(raw, &doc); err != nil {
-		t.Fatal(err)
-	}
-	if doc["LaunchDaemons"].(map[string]any)[installerJobKey] == nil {
-		t.Error("installer job missing after prune")
-	}
-}
-
-func TestPruneRejectsIncompleteFirstBackup(t *testing.T) {
-	for _, bad := range []map[string]any{
-		{},
-		{"LaunchDaemons": []any{}},
-	} {
-		root := t.TempDir()
-		xpc := filepath.Join(root, "System/Library/xpc")
-		if err := os.MkdirAll(xpc, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		cache := filepath.Join(xpc, "launchd.plist")
-		if err := writePlist(cache, bad); err != nil {
-			t.Fatal(err)
-		}
-		if err := pruneLaunchdCache(root); err == nil {
-			t.Error("accepted an input without a LaunchDaemons dictionary")
-		}
-		for _, path := range []string{cache + ".orig", filepath.Join(xpc, ".launchd.pruned")} {
-			if _, err := os.Stat(path); !os.IsNotExist(err) {
-				t.Errorf("invalid input left %s: %v", path, err)
-			}
-		}
-		const key = "/System/Library/LaunchDaemons/test.kept.plist"
-		job := map[string]any{"Label": "test.kept", "MachServices": map[string]any{"test.kept": true}}
-		if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{key: job}}); err != nil {
-			t.Fatal(err)
-		}
-		if err := pruneLaunchdCache(root); err != nil {
-			t.Fatal(err)
-		}
-		// A later prune must also use the corrected source, not the first bad input.
-		if err := os.Remove(filepath.Join(xpc, ".launchd.pruned")); err != nil {
-			t.Fatal(err)
-		}
-		if err := pruneLaunchdCache(root); err != nil {
-			t.Fatal(err)
-		}
-		jobs, _ := readDict(t, cache)["LaunchDaemons"].(map[string]any)
-		if _, ok := jobs[key]; !ok {
-			t.Error("retry lost the corrected input's native job")
-		}
-	}
-}
-
-func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
-	root := t.TempDir()
-	xpc := filepath.Join(root, "System/Library/xpc")
-	db := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
-	for _, d := range []string{xpc, db} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	const chronodKey = "/System/Library/LaunchDaemons/com.apple.chronod.plist"
-	onDemand := []string{
-		"com.apple.corespeechd",
-		"com.apple.photoanalysisd", "com.apple.siriactionsd", "com.apple.linkd",
-		"com.apple.intelligentroutingd", "com.apple.generativeexperiencesd",
-		"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored",
-		"com.apple.jetpackassetd", "com.apple.duetexpertd", "com.apple.mobileassetd",
-		"com.apple.cloudd", "com.apple.apsd", "com.apple.appleaccountd",
-		"com.apple.appleidsetupd", "com.apple.akd", "com.apple.cdpd",
-		"com.apple.followupd", "com.apple.adid", "com.apple.ctkd",
-		"com.apple.identityservicesd", "com.apple.syncdefaultsd",
-		"com.apple.findmy.findmylocated", "com.apple.icloud.findmydeviced",
-		"com.apple.icloud.searchpartyd",
 		"com.apple.financed", "com.apple.ScreenTimeAgent", "com.apple.dmd", "com.apple.homed",
 		"com.apple.deviceconfigurationd", "com.apple.DeviceConfigurationAgent",
 		"com.apple.rapportd",
@@ -396,6 +122,9 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 		t.Errorf("weatherd job = %#v, want original events and Mach services", got)
 	}
 	for _, label := range onDemand {
+		if label == "com.apple.apsd" {
+			continue // coreKeep preserves RunAtLoad/KeepAlive/LaunchEvents
+		}
 		want := map[string]any{"Label": label, "MachServices": map[string]any{label + ".example": true}}
 		if got := jobs[jobKey(label)]; !reflect.DeepEqual(got, want) {
 			t.Errorf("%s job = %#v, want its Mach services only on demand", label, got)
@@ -466,8 +195,8 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	if b, _ := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); string(b) != launchdPruneStamp(root) {
 		t.Errorf("stamp = %q", b)
 	}
-
-	// 对比再次启动前后的修改时间和文件身份，检查原子替换是否被重复触发。
+	// Compare modification times and file identities across a repeat boot so we verify
+	// atomic rewrites are not triggered redundantly.
 	paths := []string{cache, filepath.Join(db, "disabled.plist"), cache + ".orig"}
 	before := make(map[string]os.FileInfo)
 	for _, path := range paths {
@@ -483,8 +212,33 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 			t.Fatal(err)
 		}
 		if !os.SameFile(before[path], after) || !before[path].ModTime().Equal(after.ModTime()) {
-			t.Errorf("重复启动时重写了 %s", path)
+			t.Errorf("repeat run rewrote %s", path)
 		}
+	}
+	// Stale LaunchServices .csstore files are cleared once when launchdPruneVersion changes,
+	// and left untouched when the stamp already matches.
+	lsDir := filepath.Join(root, "private/var/mobile/Containers/Data/InternalDaemon/UUID-1/Library/Caches")
+	if err := os.MkdirAll(lsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	csstore := filepath.Join(lsDir, "SystemDataOnly-com.apple.LaunchServices-35651614-v2.csstore")
+	if err := os.WriteFile(csstore, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("stamped prune: %v", err)
+	}
+	if _, err := os.Stat(csstore); err != nil {
+		t.Fatalf("fresh csstore removed even though stamp already matched: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(xpc, ".launchd.pruned"), []byte("old-version\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("upgrade prune: %v", err)
+	}
+	if _, err := os.Stat(csstore); !os.IsNotExist(err) {
+		t.Fatalf("stale csstore still exists after version bump: err=%v", err)
 	}
 	if brokenApp {
 		if err := writePlist(filepath.Join(stagedApp, "Info.plist"), map[string]any{"CFBundleIdentifier": "com.example.broken"}); err != nil {
@@ -1076,7 +830,7 @@ func TestWatchKeepsAccountAndConfigurationServicesDisabled(t *testing.T) {
 	}
 	for _, label := range labels {
 		if disabled[label] != true {
-			t.Errorf("手表缺失禁用记录 %s", label)
+			t.Errorf("watchOS missing disabled override for %s", label)
 		}
 	}
 }

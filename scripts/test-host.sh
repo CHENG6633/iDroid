@@ -1,81 +1,3 @@
-#!/bin/sh
-# SPDX-License-Identifier: GPL-3.0-or-later
-
-# Builds and runs the host-side tests (tests/host) on the device, or on this machine with
-# IDROID_TARGET=local (scripts/device.sh). Only there may a build/host/ binary brought from
-# another machine's build be run, where there is no NDK (it has none for arm64 Linux).
-#   scripts/test-host.sh [build]    build: only builds (for another machine to run)
-set -e
-cd "$(dirname "$0")/.."
-# The shell tools test needs no cross build: it runs here, on the host.
-sh tests/host/triagelogtest.sh
-
-# Keep these lists one test per line so concurrent PRs adding host tests do not
-# collide on a single line. PREBUILT_TESTS is sorted; HOST_TESTS preserves the
-# original execution order, and locktest stays last at run time because callers
-# check its final "done" line (and local mode execs it).
-PREBUILT_TESTS="
-  bluetoothaudiotest
-  bluetoothtest
-  credtest
-  deviceidtest
-  displaygeometrytest
-  displayreleasetest
-  gpuperftest
-  iokittest
-  keventdeletetest
-  keventservicetest
-  locktest
-  pathtest
-  proclifecycle
-  procsignaltest
-  rcpc2test
-  scalertest
-  scalertransfertest
-  semtest
-  stattest
-  threadinfotest
-  torchtest
-  vulkanadapttest
-  vulkanshimtest
-  waittest
-"
-
-HOST_TESTS="
-  machotest
-  loaderheadertest
-  pathtest
-  credtest
-  proccredtest
-  fdtest
-  proclifecycle
-  procsignaltest
-  waittest
-  rlimittest
-  socktest
-  netiftest
-  stattest
-  xattrtest
-  pkgspawntest
-  bundletest
-  bluetoothtest
-  bluetoothaudiotest
-  audiolinktest
-  torchtest
-  wifitest
-  fileporttest
-  sensorstest
-  msgtest
-  psettest
-  memobjtest
-  memobjsparsetest
-  memobjsnapshotpintest
-  memobjsharedsnapshottest
-  identitytest
-  deviceidtest
-  iokittest
-  scalertest
-  signtest
   sigpendingtest
   semtest
   codesigntest
@@ -115,6 +37,7 @@ HOST_TESTS="
   pacgatest
   shmtest
   inocachetest
+  fchmodtest
   procpathtest
   fchmodexttest
   semopentest
@@ -229,7 +152,8 @@ if [ -x "$CXX" ]; then
   link_test netiftest      tests/host/netiftest.cpp kernel/bsd_if.cpp "$OBJ/device_id.o" "$OBJ/darwin.o"
   link_test stattest       tests/host/stattest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
   link_test xattrtest      tests/host/xattrtest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
-  link_test pkgspawntest  tests/host/pkgspawntest.cpp
+  link_test fchmodtest     tests/host/fchmodtest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
+  link_test pkgspawntest   tests/host/pkgspawntest.cpp
   link_test bundletest     tests/host/bundletest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/log.o"
   link_test fileporttest   -Wl,-z,separate-code tests/host/fileporttest.cpp "$OBJ/fileport.o" "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
   link_test audiolinktest  tests/host/audiolinktest.cpp "$OBJ/hostlink.o"
@@ -378,6 +302,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/xattrtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/xattrtest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/xattrtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/fchmodtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/fchmodtest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/fchmodtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/pkgspawntest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
