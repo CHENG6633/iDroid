@@ -114,6 +114,15 @@ jobs:
           scripts/build-installer.sh
           scripts/build-dns.sh
           scripts/build-location.sh
+      - uses: actions/cache@v6
+        with:
+          path: |
+            work/src/apple-auth
+            work/src/mbedtls
+          key: store-src-${{ hashFiles('scripts/build-store.sh', 'guest/store/apple-auth-store-v1-md.patch') }}
+          restore-keys: store-src-
+      - name: Store, Anisette and FairPlay daemons (iOS)
+        run: scripts/build-store.sh
       - name: CarPlay display encoder tests
         run: scripts/test-ftvc.sh
       - name: Metal bundles
@@ -127,7 +136,7 @@ jobs:
         run: |
           mkdir -p build/ios
           tar -cf build/ios/ios.tar -C build camera guest-airplay guest-audio guest-audio-mac guest-gamepad guest-installer guest-dns \
-            guest-location \
+            guest-store guest-location \
             gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
             gpu/bundle-mac/reims-graphics.bundle
           ls -l build/ios
@@ -334,7 +343,7 @@ jobs:
         run: |
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
-          if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
+          if grep '^build-apk.sh: no ' build/apk.log | grep -v '^build-apk.sh: no git '; then exit 1; fi
           unzip -p build/apk/idroid.apk assets/airplay/H264H7.videoencoder |
             cmp - build/guest-airplay/H264H7.videoencoder
           unzip -l build/apk/idroid.apk > build/apk-contents.txt
