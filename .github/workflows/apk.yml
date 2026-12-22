@@ -1,3 +1,74 @@
+# Builds the Android app with every part (ikernel, fwprep, the GPU path, the speaker's driver,
+# the IPA installer and DNS bridge), as scripts/build-*.sh do by hand, and keeps it as the run's
+# artifact. A tag v* also puts it on that tag's release: a release made here is the latest at
+# once (not a pre-release), which the app's check for new versions offers (UpdateCheck.java).
+#
+# A build of main (a push, or a run by hand) is the beta: the pre-release "beta", its tag
+# moved to the commit, its APK always iDroid-beta.apk, its name "iDroid beta VERSION", from
+# which the app reads the version (UpdateCheck.java) where the user turned on beta builds in
+# the settings.
+#
+# Two runners build it. `ios`, on a Mac, builds what only Xcode's SDKs build: the programs that
+# run inside iOS and macOS (the camera provider, the speaker's driver, the IPA installer and the
+# DNS bridge) and the Metal bundles. `build`, on Linux, builds everything else as a Linux host
+# does (the GPU library with the metallibs committed in reims-vgpu's working copy, gpu/README.md),
+# takes what `ios` made, and packs the APK.
+#
+# The Macs are few and every run waited for one, so what `ios` makes is kept (a cache) under a
+# key of all it is made from: guest/, the scripts that build it, the sources the bundles are made
+# of (the pins, reims-vgpu's patches and gpu/bundle), and this file, which names the Xcode.
+# `ios-kept` looks for it on a Linux runner, and where it is there (most changes touch none of
+# that) `ios` is skipped and `build` takes the kept parts. A new image of the Mac runner (its
+# macOS, its Xcode's build) is only met when one of those files next changes.
+#
+# Signing: the repository secret ANDROID_KEYSTORE (build/debug.keystore, base64) signs with the
+# project's key, so a build installs over the last one. Without it (pull requests from forks)
+# a key made for the run signs it; neither a tag nor the beta is released that way.
+name: APK
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/workflows/cache-prune.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
+  pull_request:
+    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/workflows/cache-prune.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
+  workflow_dispatch:
+
+# A pull request's newer push ends its older run. A run on main or a tag goes to its end: it is
+# the one whose kept builds (the caches below) every pull request reads, and ended early it keeps
+# none, so each pull request would build the GPU library, Turnip and, on a Mac, the guest's parts
+# for itself. Pushes to main while one builds wait, the newest only: it is the next beta.
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+# The metallibs committed in reims-vgpu's working copy, not ones a Mac's Xcode compiles: the path
+# a Linux host always takes, and the Mac's build script then watches nothing of Xcode's, whose
+# paths and times differ from runner to runner (gpu/README.md).
+env:
+  RVG_COMMITTED_METALLIBS: 1
+  NDK_VERSION: 29.0.14206865
+  XCODE_VERSION: "27.2"
+
+jobs:
+  ios-kept:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      hit: ${{ steps.kept.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v7
+      # git's own list of those files (path, mode, content), so that a renamed source is another
+      # key as a changed one is. Not scripts/gpu-sources.sh: a change to it changes no source.
+      - id: key
+        run: |
+          INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh scripts/build-airplay.sh \
+            scripts/build-audio.sh scripts/build-gamepad.sh scripts/build-installer.sh scripts/build-dns.sh \
             scripts/build-location.sh \
             scripts/test-ftvc.sh tests/host/FtvcEncoderTest.m tests/host/ftvctimingtest.c \
             scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle)
@@ -102,7 +173,6 @@
           JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
           [ -f "$JAR" ] || yes | "$SDKMANAGER" "platforms;android-37.0" >/dev/null
           test -f "$JAR"
-          command -v cmake >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q cmake; }
           command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
 
       - uses: actions/setup-go@v7
@@ -206,19 +276,6 @@
         run: |
           tar -xf build/ios/ios.tar -C build
           tar -tf build/ios/ios.tar | cut -d/ -f1-3 | sort -u
-
-      - uses: actions/cache@v6
-        with:
-          path: |
-            work/unicorn-2.1.4.tar.gz
-            build/unicorn/android
-            tools/sapd/target
-          key: sapd-linux-${{ hashFiles('scripts/build-sapd.sh', 'tools/sapd/Cargo.lock', 'tools/sapd/patches/**', 'tools/sapd/build.rs', 'tools/sapd/src/**', '.github/workflows/apk.yml') }}
-          restore-keys: sapd-linux-
-      - name: App Store SAP signer (sapd)
-        run: |
-          rustup target add aarch64-linux-android
-          JOBS=$(nproc) scripts/build-sapd.sh android
 
       - name: GPU library
         if: steps.gpu-dist.outputs.cache-hit != 'true'
