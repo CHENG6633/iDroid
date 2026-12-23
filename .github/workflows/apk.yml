@@ -354,6 +354,9 @@ jobs:
 
       - name: APK
         id: apk
+        env:
+          VERSION_NAME: 0.12.0-patched
+          VERSION_CODE: 2000
         run: |
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
